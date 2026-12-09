@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import {
   Clock,
   MapPin,
@@ -13,8 +13,17 @@ import {
 import { rooms, initialBookings, type Booking } from './lib/roomData';
 import { checkAvailability, formatTime, type Decision } from './lib/availability';
 import { canBook } from './booking';
+import { getBookingReasons } from './lib/bookingRules';
+import {
+  explainAvailability,
+  mockAdapter,
+  type ReasonCode,
+} from './explain';
+
 const MAX_DURATION = 120;
 const TIME_STEP = 15;
+const EXPLAIN_TIMEOUT_MS = 1000;
+const HH_MM_PATTERN = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
 
 function minutesToInputValue(m: number): string {
   const h = Math.floor(m / 60);
@@ -23,9 +32,14 @@ function minutesToInputValue(m: number): string {
 }
 
 function inputValueToMinutes(v: string): number {
+  if (!HH_MM_PATTERN.test(v)) {
+    return Number.NaN;
+  }
   const [h, m] = v.split(':').map(Number);
   return h * 60 + m;
 }
+
+
 
 const CURRENT_TIME_DEFAULT = 600; // 10:00
 
@@ -36,6 +50,11 @@ export default function App() {
   const [endStr, setEndStr] = useState('11:30');
   const [currentTime, setCurrentTime] = useState(CURRENT_TIME_DEFAULT);
   const [decision, setDecision] = useState<Decision | null>(null);
+  const [lastIsAvailable, setLastIsAvailable] = useState<boolean | null>(null);
+  const [explanationText, setExplanationText] = useState<string | null>(null);
+  const [explanationError, setExplanationError] = useState<string | null>(null);
+  const [isExplaining, setIsExplaining] = useState(false);
+  const explainRequestIdRef = useRef(0);
 
   const selectedRoom = useMemo(
     () => rooms.find((r) => r.id === selectedRoomId)!,
@@ -50,44 +69,152 @@ export default function App() {
     [bookings, selectedRoomId],
   );
 
-  const duration =
-    inputValueToMinutes(endStr) - inputValueToMinutes(startStr);
-
-  const overLimit = duration > MAX_DURATION;
   const startMin = inputValueToMinutes(startStr);
   const endMin = inputValueToMinutes(endStr);
+  const duration =
+    Number.isFinite(startMin) && Number.isFinite(endMin)
+      ? endMin - startMin
+      : Number.NaN;
+
+  const overLimit = Number.isFinite(duration) && duration > MAX_DURATION;
+
+  const resetCheckState = () => {
+    explainRequestIdRef.current += 1;
+    setIsExplaining(false);
+    setDecision(null);
+    setLastIsAvailable(null);
+    setExplanationText(null);
+    setExplanationError(null);
+  };
 
   const handleCheck = () => {
-  const result = checkAvailability({
-    start: startMin,
-    end: endMin,
-    currentTime,
-    room: selectedRoom,
-    bookings,
-  });
+    const result = checkAvailability({
+      start: startMin,
+      end: endMin,
+      currentTime,
+      room: selectedRoom,
+      bookings,
+    });
 
-  const available = canBook({
-    start: startMin,
-    end: endMin,
-    now: currentTime,
-    blocked: selectedRoom.blocked,
-    bookings: roomBookings.map((booking) => ({
+    const available = canBook({
+      start: startMin,
+      end: endMin,
+      now: currentTime,
+      blocked: selectedRoom.blocked,
+      bookings: roomBookings.map((booking) => ({
+        start: booking.start,
+        end: booking.end,
+      })),
+    });
+
+    explainRequestIdRef.current += 1;
+    setIsExplaining(false);
+    setLastIsAvailable(available);
+    setExplanationText(null);
+    setExplanationError(null);
+
+    if (available) {
+      setDecision({ status: 'available' });
+    } else if (result.status === 'unavailable') {
+      setDecision(result);
+    } else {
+      setDecision({
+        status: 'unavailable',
+        reasons: ['This time slot is unavailable.'],
+      });
+    }
+  };
+
+  const handleExplainAvailability = async () => {
+    const requestId = ++explainRequestIdRef.current;
+    setExplanationError(null);
+    setExplanationText(null);
+
+    if (!HH_MM_PATTERN.test(startStr) || !HH_MM_PATTERN.test(endStr)) {
+      if (explainRequestIdRef.current === requestId) {
+        setExplanationText(null);
+        setExplanationError(
+          'Please enter valid start and end times (HH:MM) before generating an explanation.',
+        );
+      }
+      return;
+    }
+
+    const roomLabel = selectedRoom.name.trim().slice(0, 60);
+    if (!roomLabel) {
+      if (explainRequestIdRef.current === requestId) {
+        setExplanationText(null);
+        setExplanationError('Selected room name is invalid.');
+      }
+      return;
+    }
+
+    const normalizedRoomBookings = roomBookings.map((booking) => ({
       start: booking.start,
       end: booking.end,
-    })),
-  });
+    }));
 
-  if (available) {
-    setDecision({ status: 'available' });
-  } else if (result.status === 'unavailable') {
-    setDecision(result);
-  } else {
-    setDecision({
-      status: 'unavailable',
-      reasons: ['This time slot is unavailable.'],
-    });
-  }
-};
+    const available =
+      lastIsAvailable ??
+      canBook({
+        start: startMin,
+        end: endMin,
+        now: currentTime,
+        blocked: selectedRoom.blocked,
+        bookings: normalizedRoomBookings,
+      });
+
+            const reasons = getBookingReasons({
+          start: startMin,
+          end: endMin,
+          now: currentTime,
+          blocked: selectedRoom.blocked,
+          bookings: normalizedRoomBookings,
+        });
+
+        const reasonMap: Record<string, ReasonCode> = {
+          'invalid-time': 'invalid_time',
+          'past-start': 'past_time',
+          'too-long': 'too_long',
+          blocked: 'room_blocked',
+          overlap: 'overlap',
+        };
+
+        const reasonCode: ReasonCode = available
+          ? 'available'
+          : reasonMap[reasons[0]] ?? 'overlap';
+
+    setIsExplaining(true);
+    try {
+      const output = await explainAvailability(
+        {
+          roomLabel,
+          start: startStr,
+          end: endStr,
+          isAvailable: available,
+          reasonCode,
+        },
+        mockAdapter,
+        EXPLAIN_TIMEOUT_MS,
+      );
+      if (explainRequestIdRef.current === requestId) {
+        setExplanationText(output.explanation);
+      }
+    } catch (err) {
+      if (explainRequestIdRef.current === requestId) {
+        setExplanationText(null);
+        setExplanationError(
+          err instanceof Error
+            ? err.message
+            : 'Unable to generate an explanation for the current inputs.',
+        );
+      }
+    } finally {
+      if (explainRequestIdRef.current === requestId) {
+        setIsExplaining(false);
+      }
+    }
+  };
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-800">
@@ -128,9 +255,10 @@ export default function App() {
               return (
                 <button
                   key={room.id}
+                  type="button"
                   onClick={() => {
                     setSelectedRoomId(room.id);
-                    setDecision(null);
+                    resetCheckState();
                   }}
                   className={[
                     'text-left rounded-xl border p-4 transition-all duration-200',
@@ -179,7 +307,7 @@ export default function App() {
                 value={startStr}
                 onChange={(e) => {
                   setStartStr(e.target.value);
-                  setDecision(null);
+                  resetCheckState();
                 }}
                 className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-teal-400 focus:border-teal-400 transition"
               />
@@ -198,7 +326,7 @@ export default function App() {
                 value={endStr}
                 onChange={(e) => {
                   setEndStr(e.target.value);
-                  setDecision(null);
+                  resetCheckState();
                 }}
                 className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-teal-400 focus:border-teal-400 transition"
               />
@@ -219,8 +347,11 @@ export default function App() {
               step={TIME_STEP * 60}
               value={minutesToInputValue(currentTime)}
               onChange={(e) => {
-                setCurrentTime(inputValueToMinutes(e.target.value));
-                setDecision(null);
+                const nextCurrent = inputValueToMinutes(e.target.value);
+                if (Number.isFinite(nextCurrent)) {
+                  setCurrentTime(nextCurrent);
+                  resetCheckState();
+                }
               }}
               className="w-full sm:w-48 rounded-lg border border-slate-300 px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-teal-400 focus:border-teal-400 transition"
             />
@@ -241,7 +372,7 @@ export default function App() {
                     : 'text-slate-500'
                 }
               >
-                {duration > 0 ? `${duration} min` : '—'}
+                {Number.isFinite(duration) && duration > 0 ? `${duration} min` : '—'}
               </span>
             </div>
             <div className="h-2 rounded-full bg-slate-100 overflow-hidden">
@@ -251,7 +382,11 @@ export default function App() {
                   overLimit ? 'bg-red-500' : 'bg-teal-500',
                 ].join(' ')}
                 style={{
-                  width: `${Math.min(100, (Math.max(0, duration) / MAX_DURATION) * 100)}%`,
+                  width: `${
+                    Number.isFinite(duration)
+                      ? Math.min(100, (Math.max(0, duration) / MAX_DURATION) * 100)
+                      : 0
+                  }%`,
                 }}
               />
             </div>
@@ -262,13 +397,24 @@ export default function App() {
             )}
           </div>
 
-          {/* Check button */}
-          <button
-            onClick={handleCheck}
-            className="w-full sm:w-auto bg-teal-600 hover:bg-teal-700 text-white font-semibold px-6 py-3 rounded-xl transition-colors duration-200 shadow-sm"
-          >
-            Check Availability
-          </button>
+          {/* Action buttons */}
+          <div className="flex flex-wrap gap-3">
+            <button
+              type="button"
+              onClick={handleCheck}
+              className="w-full sm:w-auto bg-teal-600 hover:bg-teal-700 text-white font-semibold px-6 py-3 rounded-xl transition-colors duration-200 shadow-sm"
+            >
+              Check Availability
+            </button>
+            <button
+              type="button"
+              onClick={handleExplainAvailability}
+              disabled={isExplaining}
+              className="w-full sm:w-auto border border-slate-300 hover:bg-slate-50 disabled:opacity-60 text-slate-700 font-semibold px-5 py-3 rounded-xl transition-colors duration-200"
+            >
+              {isExplaining ? 'Generating...' : 'Explain availability'}
+            </button>
+          </div>
 
           {/* Decision banner */}
           {decision && (
@@ -315,6 +461,29 @@ export default function App() {
                   interval.
                 </p>
               )}
+            </div>
+          )}
+
+          {/* Validation notice for explanation request */}
+          {explanationError && (
+            <div
+              role="alert"
+              className="mt-4 rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-sm text-amber-800"
+            >
+              {explanationError}
+            </div>
+          )}
+
+          {/* Separate generated explanation panel */}
+          {explanationText && (
+            <div
+              aria-label="Generated explanation"
+              className="mt-4 rounded-xl border border-slate-200 bg-slate-50 p-4"
+            >
+              <p className="text-xs font-semibold uppercase tracking-wide text-slate-500 mb-1">
+                Generated explanation (mock), not a booking decision
+              </p>
+              <p className="text-sm text-slate-700">{explanationText}</p>
             </div>
           )}
         </section>
